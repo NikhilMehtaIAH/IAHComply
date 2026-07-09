@@ -64,7 +64,7 @@ struct AdminSharePointSettingsView: View {
                                 .foregroundColor(.white.opacity(0.82))
                         }
 
-                        Text("After MSAL sign-in is added, these values will let the app list, upload and download PDFs from your SharePoint document library through Microsoft Graph.")
+                        Text("The Entra app registration must have delegated Sites.Selected consent and a write grant to this SharePoint site. After Microsoft sign-in, the app can sync only with the selected site through Microsoft Graph.")
                             .font(.system(size: 12))
                             .foregroundColor(.white.opacity(0.48))
                             .lineSpacing(3)

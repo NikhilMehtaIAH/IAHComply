@@ -198,8 +198,10 @@ struct PDFViewerView: View {
                 }
                 .alert("Accept Compliance?", isPresented: $showSignConfirmation) {
                     Button("Accept & Sign") {
-                        appState.signCircular(circular.id)
-                        showStatus("Compliance accepted")
+                        Task {
+                            await appState.signCircular(circular.id)
+                            showStatus(appState.pendingComplianceRecords.isEmpty ? "Compliance accepted and sent to Excel" : "Compliance accepted; Excel update pending")
+                        }
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {

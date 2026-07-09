@@ -22,7 +22,8 @@ struct SharePointDriveItem: Codable, Identifiable {
 
 struct SharePointFolderFacet: Codable {}
 
-struct SharePointComplianceRecord {
+struct SharePointComplianceRecord: Codable, Identifiable, Equatable {
+    let id: String
     let circularTitle: String
     let circularFileName: String
     let circularItemId: String
@@ -30,6 +31,24 @@ struct SharePointComplianceRecord {
     let userEmail: String
     let signedAt: Date
     let status: String
+
+    init(id: String = UUID().uuidString,
+         circularTitle: String,
+         circularFileName: String,
+         circularItemId: String,
+         userName: String,
+         userEmail: String,
+         signedAt: Date,
+         status: String) {
+        self.id = id
+        self.circularTitle = circularTitle
+        self.circularFileName = circularFileName
+        self.circularItemId = circularItemId
+        self.userName = userName
+        self.userEmail = userEmail
+        self.signedAt = signedAt
+        self.status = status
+    }
 }
 
 struct SharePointDrive: Codable, Identifiable {
@@ -263,27 +282,130 @@ final class SharePointService {
 
         var lastError: Error?
         for driveBasePath in try await driveBasePaths(accessToken: accessToken) {
-            for workbookPath in complianceWorkbookPaths {
-                for tableName in ["Compliance", "Table1"] {
-                    do {
-                        let path = "\(driveBasePath)/root:/\(workbookPath.graphPathEncoded):/workbook/tables/\(tableName)/rows/add"
-                        guard let url = URL(string: path) else { throw SharePointServiceError.invalidURL }
-                        var request = URLRequest(url: url)
-                        request.httpMethod = "POST"
-                        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-                        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                        request.httpBody = try JSONSerialization.data(withJSONObject: ["values": values])
+            if let workbookItem = try? await complianceWorkbookItem(driveBasePath: driveBasePath, accessToken: accessToken) {
+                do {
+                    try await appendComplianceValues(values, workbookResourcePath: "\(driveBasePath)/items/\(workbookItem.id)", accessToken: accessToken)
+                    return
+                } catch {
+                    lastError = error
+                }
+            }
 
-                        let (data, response) = try await session.data(for: request)
-                        try validate(response: response, data: data)
-                        return
-                    } catch {
-                        lastError = error
-                    }
+            for workbookPath in complianceWorkbookPaths {
+                do {
+                    try await appendComplianceValues(values, workbookResourcePath: "\(driveBasePath)/root:/\(workbookPath.graphPathEncoded):", accessToken: accessToken)
+                    return
+                } catch {
+                    lastError = error
                 }
             }
         }
 
+        throw lastError ?? SharePointServiceError.folderNotFound("Circular Compliance.xlsx")
+    }
+
+    private func appendComplianceValues(_ values: [[Any]],
+                                        workbookResourcePath: String,
+                                        accessToken: String) async throws {
+        var lastError: Error?
+        for tableName in ["Compliance", "Table1"] {
+            do {
+                try await addComplianceRow(values, tableName: tableName, workbookResourcePath: workbookResourcePath, accessToken: accessToken)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+
+        do {
+            try await createComplianceTable(workbookResourcePath: workbookResourcePath, accessToken: accessToken)
+            try await addComplianceRow(values, tableName: "Compliance", workbookResourcePath: workbookResourcePath, accessToken: accessToken)
+            return
+        } catch {
+            lastError = error
+        }
+
+        throw lastError ?? SharePointServiceError.folderNotFound("Circular Compliance.xlsx")
+    }
+
+    private func addComplianceRow(_ values: [[Any]],
+                                  tableName: String,
+                                  workbookResourcePath: String,
+                                  accessToken: String) async throws {
+        let path = "\(workbookResourcePath)/workbook/tables/\(tableName)/rows"
+        guard let url = URL(string: path) else { throw SharePointServiceError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["values": values])
+
+        let (data, response) = try await session.data(for: request)
+        try validate(response: response, data: data)
+    }
+
+    private func createComplianceTable(workbookResourcePath: String,
+                                       accessToken: String) async throws {
+        let worksheets: GraphCollection<WorkbookWorksheet> = try await sendJSONRequest(
+            "\(workbookResourcePath)/workbook/worksheets",
+            accessToken: accessToken
+        )
+        let worksheet = worksheets.value.first { ($0.name ?? "").caseInsensitiveCompare("Compliance") == .orderedSame } ?? worksheets.value.first
+        guard let worksheet else { throw SharePointServiceError.folderNotFound("Circular Compliance.xlsx") }
+
+        let headers = [[
+            "Circular Title",
+            "Circular File Name",
+            "Circular Item ID",
+            "User Name",
+            "User Email",
+            "Signed At",
+            "Status"
+        ]]
+        let rangePath = "\(workbookResourcePath)/workbook/worksheets/\(worksheet.id)/range(address='A1:G1')"
+        guard let rangeURL = URL(string: rangePath) else { throw SharePointServiceError.invalidURL }
+        var rangeRequest = URLRequest(url: rangeURL)
+        rangeRequest.httpMethod = "PATCH"
+        rangeRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        rangeRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        rangeRequest.httpBody = try JSONSerialization.data(withJSONObject: ["values": headers])
+        let (rangeData, rangeResponse) = try await session.data(for: rangeRequest)
+        try validate(response: rangeResponse, data: rangeData)
+
+        let sheetName = (worksheet.name ?? "Sheet1").replacingOccurrences(of: "'", with: "''")
+        let tablePath = "\(workbookResourcePath)/workbook/tables/add"
+        guard let tableURL = URL(string: tablePath) else { throw SharePointServiceError.invalidURL }
+        var tableRequest = URLRequest(url: tableURL)
+        tableRequest.httpMethod = "POST"
+        tableRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        tableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        tableRequest.httpBody = try JSONSerialization.data(withJSONObject: [
+            "address": "'\(sheetName)'!A1:G1",
+            "hasHeaders": true
+        ])
+        let table: WorkbookTable = try await send(tableRequest)
+
+        guard let nameURL = URL(string: "\(workbookResourcePath)/workbook/tables/\(table.id)") else {
+            throw SharePointServiceError.invalidURL
+        }
+        var nameRequest = URLRequest(url: nameURL)
+        nameRequest.httpMethod = "PATCH"
+        nameRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        nameRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        nameRequest.httpBody = try JSONSerialization.data(withJSONObject: ["name": "Compliance"])
+        let (nameData, nameResponse) = try await session.data(for: nameRequest)
+        try validate(response: nameResponse, data: nameData)
+    }
+
+    private func complianceWorkbookItem(driveBasePath: String, accessToken: String) async throws -> SharePointDriveItem {
+        var lastError: Error?
+        for workbookPath in complianceWorkbookPaths {
+            do {
+                return try await sendJSONRequest("\(driveBasePath)/root:/\(workbookPath.graphPathEncoded)", accessToken: accessToken)
+            } catch {
+                lastError = error
+            }
+        }
         throw lastError ?? SharePointServiceError.folderNotFound("Circular Compliance.xlsx")
     }
 
@@ -378,6 +500,15 @@ final class SharePointService {
 
 private struct GraphCollection<Value: Decodable>: Decodable {
     let value: [Value]
+}
+
+private struct WorkbookWorksheet: Decodable {
+    let id: String
+    let name: String?
+}
+
+private struct WorkbookTable: Decodable {
+    let id: String
 }
 
 private extension Error {

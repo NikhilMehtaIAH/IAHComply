@@ -24,6 +24,7 @@ class AppState: ObservableObject {
     @Published var microsoftAuthMessage: String? = nil
     @Published var graphAccessToken: String? = nil
     @Published var lastSharePointSyncSucceeded: Bool = false
+    @Published var pendingComplianceRecords: [SharePointComplianceRecord] = []
 
     // MARK: - Storage Keys
     private let docsKey      = "iahcomply_documents_v1"
@@ -40,6 +41,7 @@ class AppState: ObservableObject {
     private let activePDFTabIdKey = "iahcomply_active_pdf_tab_id_v1"
     private let isPDFTabRailCollapsedKey = "iahcomply_pdf_tab_rail_collapsed_v1"
     private let cachedPDFRecordsKey = "iahcomply_cached_pdf_records_v1"
+    private let pendingComplianceRecordsKey = "iahcomply_pending_compliance_records_v1"
 
     init() {
         load()
@@ -82,6 +84,7 @@ class AppState: ObservableObject {
         openPDFTabs = decode([OpenPDFTab].self, key: openPDFTabsKey) ?? []
         activePDFTabId = UserDefaults.standard.string(forKey: activePDFTabIdKey)
         isPDFTabRailCollapsed = UserDefaults.standard.bool(forKey: isPDFTabRailCollapsedKey)
+        pendingComplianceRecords = decode([SharePointComplianceRecord].self, key: pendingComplianceRecordsKey) ?? []
         pruneStalePDFTabs()
     }
 
@@ -129,6 +132,7 @@ class AppState: ObservableObject {
         encode(documentAnnotations, key: documentAnnotationsKey)
         encode(sharePointConfig, key: sharePointConfigKey)
         encode(openPDFTabs, key: openPDFTabsKey)
+        encode(pendingComplianceRecords, key: pendingComplianceRecordsKey)
         if let activePDFTabId { UserDefaults.standard.set(activePDFTabId, forKey: activePDFTabIdKey) } else { UserDefaults.standard.removeObject(forKey: activePDFTabIdKey) }
         UserDefaults.standard.set(isPDFTabRailCollapsed, forKey: isPDFTabRailCollapsedKey)
     }
@@ -147,6 +151,7 @@ class AppState: ObservableObject {
             microsoftAccountIdentifier = result.accountIdentifier
             microsoftAuthMessage = result.accountName.map { "Signed in as \($0)" } ?? "Signed in to Microsoft"
             lastSharePointSyncSucceeded = false
+            await flushPendingComplianceRecordsIfPossible()
         } catch {
             graphAccessToken = nil
             lastSharePointSyncSucceeded = false
@@ -226,6 +231,7 @@ class AppState: ObservableObject {
         }
 
         let importedCount = await importSharePointPDFs(folderItems: folderItems, service: service, accessToken: graphAccessToken)
+        await flushPendingComplianceRecordsIfPossible()
         completeSync()
         lastSharePointSyncSucceeded = missingFolders.isEmpty
         if missingFolders.isEmpty {
@@ -393,21 +399,26 @@ class AppState: ObservableObject {
 
     @MainActor
     func uploadSharePointPDF(localURL: URL, fileName: String, folder: SharePointFolder) async -> Bool {
+        await uploadSharePointPDFItem(localURL: localURL, fileName: fileName, folder: folder) != nil
+    }
+
+    @MainActor
+    func uploadSharePointPDFItem(localURL: URL, fileName: String, folder: SharePointFolder) async -> SharePointDriveItem? {
         guard let graphAccessToken else {
             microsoftAuthMessage = "Microsoft sign-in is required before uploading to SharePoint."
-            return false
+            return nil
         }
 
         do {
             let safeName = fileName.hasSuffix(".pdf") ? fileName : "\(fileName).pdf"
             let service = SharePointService(config: sharePointConfig)
-            _ = try await service.uploadSmallFile(localURL: localURL, folder: folder, fileName: safeName, accessToken: graphAccessToken)
+            let item = try await service.uploadSmallFile(localURL: localURL, folder: folder, fileName: safeName, accessToken: graphAccessToken)
             _ = await syncSharePointReadOnly()
-            return true
+            return item
         } catch {
             lastSharePointSyncSucceeded = false
             microsoftAuthMessage = error.localizedDescription
-            return false
+            return nil
         }
     }
 
@@ -788,32 +799,67 @@ class AppState: ObservableObject {
         return circular.signatures.contains { $0.employeeId == currentEmployeeId }
     }
 
-    func signCircular(_ circularId: String) {
+    @MainActor
+    func signCircular(_ circularId: String) async {
         guard let idx = circulars.firstIndex(where: { $0.id == circularId }) else { return }
         guard circulars[idx].requiresSignature else { return }
-        guard !hasSignedCircular(circularId) else { return }
-        let sig = Signature(employeeName: currentEmployeeName, employeeId: currentEmployeeId)
-        circulars[idx].signatures.append(sig)
-        let signedCircular = circulars[idx]
-        let accessToken = graphAccessToken
-        let config = sharePointConfig
-        let accountName = microsoftAccountName ?? currentEmployeeName
-        save()
 
-        if let accessToken {
-            Task {
-                let record = SharePointComplianceRecord(
-                    circularTitle: signedCircular.title,
-                    circularFileName: signedCircular.sharePointWebURL.flatMap { URL(string: $0)?.lastPathComponent } ?? signedCircular.title,
-                    circularItemId: signedCircular.sharePointItemId ?? signedCircular.id,
-                    userName: currentEmployeeName,
-                    userEmail: accountName,
-                    signedAt: sig.timestamp,
-                    status: "Signed"
-                )
-                try? await SharePointService(config: config).appendComplianceRecord(record, accessToken: accessToken)
+        if !hasSignedCircular(circularId) {
+            let sig = Signature(employeeName: currentEmployeeName, employeeId: currentEmployeeId)
+            circulars[idx].signatures.append(sig)
+            let signedCircular = circulars[idx]
+            let record = SharePointComplianceRecord(
+                circularTitle: signedCircular.title,
+                circularFileName: signedCircular.sharePointWebURL.flatMap { URL(string: $0)?.lastPathComponent } ?? signedCircular.title,
+                circularItemId: signedCircular.sharePointItemId ?? signedCircular.id,
+                userName: currentEmployeeName,
+                userEmail: microsoftAccountName ?? currentEmployeeName,
+                signedAt: sig.timestamp,
+                status: "Signed"
+            )
+            pendingComplianceRecords.append(record)
+            save()
+        }
+
+        if graphAccessToken == nil {
+            microsoftAuthMessage = "Compliance accepted locally. Microsoft sign-in is required to update Excel."
+            await signInToMicrosoft()
+        } else {
+            await flushPendingComplianceRecordsIfPossible()
+        }
+
+        if pendingComplianceRecords.isEmpty {
+            microsoftAuthMessage = "Compliance accepted and written to the Excel compliance sheet."
+        } else if microsoftAuthMessage == nil {
+            microsoftAuthMessage = "Compliance accepted locally. Excel update is still pending."
+        }
+    }
+
+    @MainActor
+    func flushPendingComplianceRecordsIfPossible() async {
+        guard let graphAccessToken, !pendingComplianceRecords.isEmpty else { return }
+
+        let service = SharePointService(config: sharePointConfig)
+        var remainingRecords: [SharePointComplianceRecord] = []
+        var lastError: Error?
+
+        for record in pendingComplianceRecords {
+            do {
+                try await service.appendComplianceRecord(record, accessToken: graphAccessToken)
+            } catch {
+                remainingRecords.append(record)
+                lastError = error
             }
         }
+
+        pendingComplianceRecords = remainingRecords
+        if let lastError {
+            lastSharePointSyncSucceeded = false
+            microsoftAuthMessage = "Some compliance records are saved locally but could not be written to Excel: \(lastError.localizedDescription)"
+        } else if !remainingRecords.isEmpty {
+            microsoftAuthMessage = "\(remainingRecords.count) compliance record\(remainingRecords.count == 1 ? "" : "s") still pending Excel sync."
+        }
+        save()
     }
 
     func updateCircularMetadata(matchingTitle title: String,
@@ -823,6 +869,21 @@ class AppState: ObservableObject {
                                 priority: CircularPriority,
                                 requiresSignature: Bool) {
         guard let index = circulars.firstIndex(where: { $0.title == title }) else { return }
+        circulars[index].refNumber = refNumber
+        circulars[index].title = displayTitle
+        circulars[index].type = type
+        circulars[index].priority = priority
+        circulars[index].requiresSignature = requiresSignature
+        save()
+    }
+
+    func updateCircularMetadata(matchingSharePointItemId itemId: String,
+                                refNumber: String,
+                                displayTitle: String,
+                                type: String,
+                                priority: CircularPriority,
+                                requiresSignature: Bool) {
+        guard let index = circulars.firstIndex(where: { $0.sharePointItemId == itemId }) else { return }
         circulars[index].refNumber = refNumber
         circulars[index].title = displayTitle
         circulars[index].type = type

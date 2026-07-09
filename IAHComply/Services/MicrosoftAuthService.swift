@@ -35,10 +35,7 @@ enum MicrosoftAuthServiceError: LocalizedError {
 final class MicrosoftAuthService {
     static let graphScopes = [
         "User.Read",
-        "Files.Read.All",
-        "Files.ReadWrite.All",
-        "Sites.Read.All",
-        "Sites.ReadWrite.All"
+        "Sites.Selected"
     ]
 
     private let config: SharePointConfig

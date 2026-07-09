@@ -156,15 +156,15 @@ struct AdminIssueCircularView: View {
         guard let selectedPDFPath else { return }
         isUploading = true
         Task {
-            let success = await appState.uploadSharePointPDF(
+            let uploadedItem = await appState.uploadSharePointPDFItem(
                 localURL: URL(fileURLWithPath: selectedPDFPath),
                 fileName: sharePointFileName(),
                 folder: .circulars
             )
             await MainActor.run {
                 isUploading = false
-                if success {
-                    applyCircularMetadataToSyncedItem()
+                if let uploadedItem {
+                    applyCircularMetadataToSyncedItem(itemId: uploadedItem.id)
                     withAnimation { showSuccess = true }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { dismiss() }
                 } else {
@@ -234,8 +234,16 @@ struct AdminIssueCircularView: View {
         return "\(base.isEmpty ? selectedPDFName : base).pdf"
     }
 
-    private func applyCircularMetadataToSyncedItem() {
+    private func applyCircularMetadataToSyncedItem(itemId: String) {
         let expectedTitle = (sharePointFileName() as NSString).deletingPathExtension
+        appState.updateCircularMetadata(
+            matchingSharePointItemId: itemId,
+            refNumber: refNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+            displayTitle: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            type: type,
+            priority: priority,
+            requiresSignature: requiresSignature
+        )
         appState.updateCircularMetadata(
             matchingTitle: expectedTitle,
             refNumber: refNumber.trimmingCharacters(in: .whitespacesAndNewlines),
