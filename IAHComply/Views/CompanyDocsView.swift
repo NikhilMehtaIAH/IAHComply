@@ -2,15 +2,13 @@ import SwiftUI
 
 struct CompanyDocsView: View {
     @EnvironmentObject var appState: AppState
-    @State private var selectedCategory = "All"
+    @State private var selectedCategory = "Operations"
     @State private var showPDFWorkspace = false
 
-    var categories: [String] { ["All"] + appState.companyDocCategories }
+    var categories: [String] { appState.companyDocCategories }
 
     var filtered: [CompanyDoc] {
-        selectedCategory == "All"
-            ? appState.companyDocs
-            : appState.companyDocs.filter { $0.category == selectedCategory }
+        appState.companyDocs.filter { $0.category == selectedCategory }
     }
 
     var body: some View {
@@ -82,9 +80,20 @@ struct CompanyDocsView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbarBackground(Color(hex: "3A59AA"), for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        .onAppear(perform: ensureSelectedCategoryIsVisible)
+        .onChange(of: appState.companyDocCategories) {
+            ensureSelectedCategoryIsVisible()
+        }
         .fullScreenCover(isPresented: $showPDFWorkspace) {
             PDFWorkspaceView()
                 .environmentObject(appState)
+        }
+    }
+
+    private func ensureSelectedCategoryIsVisible() {
+        guard !categories.isEmpty else { return }
+        if !categories.contains(selectedCategory) {
+            selectedCategory = categories[0]
         }
     }
 }

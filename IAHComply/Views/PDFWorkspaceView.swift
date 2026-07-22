@@ -55,7 +55,7 @@ struct PDFWorkspaceView: View {
                             appState.setPDFTabRailCollapsed(!appState.isPDFTabRailCollapsed)
                         }
                     } label: {
-                        Image(systemName: appState.isPDFTabRailCollapsed ? "sidebar.left" : "sidebar.left.hide")
+                        Image(systemName: "sidebar.left")
                     }
                     .disabled(appState.openPDFTabs.isEmpty)
                     .accessibilityLabel(appState.isPDFTabRailCollapsed ? "Show PDF tabs" : "Minimize PDF tabs")
@@ -363,23 +363,6 @@ private struct PDFHorizontalTabBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    appState.setPDFTabRailCollapsed(!appState.isPDFTabRailCollapsed)
-                }
-            } label: {
-                Image(systemName: appState.isPDFTabRailCollapsed ? "sidebar.left" : "sidebar.left.hide")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 36)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Color(hex: "2564AA"))
-                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
-                    )
-            }
-            .accessibilityLabel(appState.isPDFTabRailCollapsed ? "Expand PDF tabs" : "Minimize PDF tabs")
-
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(appState.openPDFTabs) { tab in

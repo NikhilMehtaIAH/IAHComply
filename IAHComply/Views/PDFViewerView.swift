@@ -17,6 +17,16 @@ struct PDFViewerView: View {
     @State private var noteText = ""
     @State private var showNoteSheet = false
     @State private var showSignConfirmation = false
+    @State private var isHorizontalScrolling = false
+    @State private var isPageByPage = true
+
+    private var pdfDisplayMode: PDFDisplayMode {
+        isPageByPage ? .singlePage : .singlePageContinuous
+    }
+
+    private var pdfDisplayDirection: PDFDisplayDirection {
+        isHorizontalScrolling ? .horizontal : .vertical
+    }
 
     var body: some View {
         ZStack {
@@ -26,6 +36,8 @@ struct PDFViewerView: View {
                 PDFKitRepresentedView(
                     url: localURL,
                     bookmarkPage: annotation.bookmarkedPage,
+                    displayMode: pdfDisplayMode,
+                    displayDirection: pdfDisplayDirection,
                     controller: controller
                 )
                 .ignoresSafeArea(edges: .bottom)
@@ -138,32 +150,65 @@ struct PDFViewerView: View {
     }
 
     private var annotationToolbar: some View {
-        HStack(spacing: 8) {
-            Button(action: bookmarkCurrentPage) {
-                Label("Bookmark", systemImage: "bookmark")
-            }
+        HStack(spacing: 14) {
+            toolbarIconButton(
+                label: isHorizontalScrolling ? "Vertical scrolling" : "Horizontal scrolling",
+                systemImage: isHorizontalScrolling ? "arrow.up.and.down" : "arrow.left.and.right",
+                isActive: isHorizontalScrolling,
+                action: toggleScrollDirection
+            )
 
-            Button(action: highlightSelection) {
-                Label("Highlight", systemImage: "highlighter")
-            }
+            toolbarIconButton(
+                label: isPageByPage ? "Continuous scrolling" : "Page by page",
+                systemImage: isPageByPage ? "rectangle.stack" : "doc.plaintext",
+                isActive: isPageByPage,
+                action: togglePageMode
+            )
 
-            Button {
+            toolbarIconButton(label: "Bookmark", systemImage: "bookmark", action: bookmarkCurrentPage)
+            toolbarIconButton(label: "Highlight", systemImage: "highlighter", action: highlightSelection)
+
+            toolbarIconButton(label: "Note", systemImage: "square.and.pencil") {
                 showNoteSheet = true
-            } label: {
-                Label("Note", systemImage: "square.and.pencil")
             }
 
-            Button(action: savePDF) {
-                Label("Save", systemImage: "square.and.arrow.down")
-            }
+            toolbarIconButton(label: "Save", systemImage: "square.and.arrow.down", action: savePDF)
         }
-        .font(.system(size: 12, weight: .semibold))
-        .labelStyle(.iconOnly)
-        .foregroundColor(.white)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .background(.ultraThinMaterial)
+    }
+
+    private func toggleScrollDirection() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isHorizontalScrolling.toggle()
+        }
+        showStatus(isHorizontalScrolling ? "Horizontal scrolling enabled" : "Vertical scrolling enabled")
+    }
+
+    private func togglePageMode() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isPageByPage.toggle()
+        }
+        showStatus(isPageByPage ? "Page-by-page enabled" : "Continuous scrolling enabled")
+    }
+
+    private func toolbarIconButton(label: String,
+                                   systemImage: String,
+                                   isActive: Bool = false,
+                                   action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 46, height: 42)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(isActive ? Color(hex: "2564AA").opacity(0.95) : Color.white.opacity(0.10))
+                )
+        }
+        .accessibilityLabel(label)
     }
 
     private func complianceToolbar(for circular: Circular) -> some View {
@@ -386,14 +431,13 @@ final class PDFViewerController {
 struct PDFKitRepresentedView: UIViewRepresentable {
     let url: URL
     let bookmarkPage: Int?
+    let displayMode: PDFDisplayMode
+    let displayDirection: PDFDisplayDirection
     let controller: PDFViewerController
 
     func makeUIView(context: Context) -> PDFView {
         let pdfView = PDFView()
-        pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
-        pdfView.displayDirection = .vertical
-        pdfView.backgroundColor = .black
+        configure(pdfView)
         controller.pdfView = pdfView
         context.coordinator.observeSelectionChanges(in: pdfView, controller: controller)
         return pdfView
@@ -401,6 +445,7 @@ struct PDFKitRepresentedView: UIViewRepresentable {
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
         controller.pdfView = pdfView
+        configure(pdfView)
 
         guard context.coordinator.loadedURL != url else { return }
         context.coordinator.loadedURL = url
@@ -414,6 +459,13 @@ struct PDFKitRepresentedView: UIViewRepresentable {
            let page = document.page(at: bookmarkPage - 1) {
             pdfView.go(to: page)
         }
+    }
+
+    private func configure(_ pdfView: PDFView) {
+        pdfView.autoScales = true
+        pdfView.displayMode = displayMode
+        pdfView.displayDirection = displayDirection
+        pdfView.backgroundColor = .black
     }
 
     func makeCoordinator() -> Coordinator {

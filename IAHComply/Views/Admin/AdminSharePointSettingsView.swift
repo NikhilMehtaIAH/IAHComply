@@ -5,6 +5,7 @@ struct AdminSharePointSettingsView: View {
     @State private var config = SharePointConfig()
     @State private var showSaved = false
     @State private var isSigningIn = false
+    @State private var isCheckingComplianceSetup = false
 
     var body: some View {
         ZStack {
@@ -129,6 +130,46 @@ struct AdminSharePointSettingsView: View {
                         }
                     }
 
+                    FormCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "checklist.checked")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundColor(Color(hex: "86EFAC"))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Compliance Excel Check")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text(appState.complianceSetupCheckMessage ?? "Checks SharePoint write access and confirms the Circular Compliance workbook can be opened through Microsoft Graph.")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.white.opacity(0.5))
+                                        .lineLimit(5)
+                                }
+                            }
+
+                            Button {
+                                checkComplianceSetup()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isCheckingComplianceSetup {
+                                        ProgressView()
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "doc.badge.gearshape")
+                                    }
+                                    Text(isCheckingComplianceSetup ? "Checking..." : "Check Compliance Setup")
+                                        .font(.system(size: 14, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(Color(hex: "2564AA")))
+                            }
+                            .disabled(isCheckingComplianceSetup)
+                        }
+                    }
+
                     Button { save() } label: {
                         HStack(spacing: 8) {
                             Image(systemName: showSaved ? "checkmark" : "externaldrive.connected.to.line.below")
@@ -180,6 +221,18 @@ struct AdminSharePointSettingsView: View {
             await appState.signOutOfMicrosoft()
             await MainActor.run {
                 isSigningIn = false
+            }
+        }
+    }
+
+    private func checkComplianceSetup() {
+        normalizeConfig()
+        appState.updateSharePointConfig(config)
+        isCheckingComplianceSetup = true
+        Task {
+            await appState.checkComplianceSetup()
+            await MainActor.run {
+                isCheckingComplianceSetup = false
             }
         }
     }

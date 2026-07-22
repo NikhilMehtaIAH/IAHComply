@@ -26,6 +26,11 @@ enum AircraftType: String, CaseIterable, Codable, Identifiable {
         case .gulfstream700:    return "G7"
         }
     }
+
+    static func matchingDisplayName(_ name: String) -> AircraftType? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return allCases.first { $0.displayName.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
 }
 
 struct AircraftFolder: Identifiable, Hashable {

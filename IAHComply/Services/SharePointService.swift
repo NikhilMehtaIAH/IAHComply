@@ -51,6 +51,19 @@ struct SharePointComplianceRecord: Codable, Identifiable, Equatable {
     }
 }
 
+struct SharePointComplianceWorkbookCheck {
+    let workbookName: String
+    let worksheetNames: [String]
+    let tableNames: [String]
+
+    var hasComplianceTable: Bool {
+        tableNames.contains { tableName in
+            tableName.caseInsensitiveCompare("Compliance") == .orderedSame ||
+            tableName.caseInsensitiveCompare("Table1") == .orderedSame
+        }
+    }
+}
+
 struct SharePointDrive: Codable, Identifiable {
     let id: String
     let name: String
@@ -188,6 +201,7 @@ final class SharePointService {
 
     func uploadSmallFile(localURL: URL,
                          folder: SharePointFolder,
+                         subfolderPath: String? = nil,
                          fileName: String,
                          accessToken: String) async throws -> SharePointDriveItem {
         let data = try Data(contentsOf: localURL)
@@ -197,7 +211,13 @@ final class SharePointService {
         for driveBasePath in try await driveBasePaths(accessToken: accessToken) {
             do {
                 let folderPath = try await resolvedStoragePath(for: folder, driveBasePath: driveBasePath, accessToken: accessToken)
-                let path = "\(driveBasePath)/root:/\(folderPath.graphPathEncoded)/\(encodedName):/content"
+                let uploadFolderPath = try await resolvedUploadPath(
+                    baseFolderPath: folderPath,
+                    subfolderPath: subfolderPath,
+                    driveBasePath: driveBasePath,
+                    accessToken: accessToken
+                )
+                let path = "\(driveBasePath)/root:/\(uploadFolderPath.graphPathEncoded)/\(encodedName):/content"
                 guard let url = URL(string: path) else { throw SharePointServiceError.invalidURL }
 
                 var request = URLRequest(url: url)
@@ -266,6 +286,72 @@ final class SharePointService {
         }
 
         throw lastError ?? SharePointServiceError.folderNotFound(itemId)
+    }
+
+    func verifySiteWriteAccess(accessToken: String) async throws {
+        let fileName = ".iahcomply-access-check-\(UUID().uuidString).txt"
+        let data = Data("IAHComply SharePoint write access check".utf8)
+        var lastError: Error?
+
+        for driveBasePath in try await driveBasePaths(accessToken: accessToken) {
+            do {
+                let folderPath = try await writableAccessCheckFolderPath(driveBasePath: driveBasePath, accessToken: accessToken)
+                let encodedFileName = fileName.graphPathEncoded
+                let path: String
+                if folderPath.isEmpty {
+                    path = "\(driveBasePath)/root:/\(encodedFileName):/content"
+                } else {
+                    path = "\(driveBasePath)/root:/\(folderPath.graphPathEncoded)/\(encodedFileName):/content"
+                }
+                guard let url = URL(string: path) else { throw SharePointServiceError.invalidURL }
+
+                var request = URLRequest(url: url)
+                request.httpMethod = "PUT"
+                request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+                request.httpBody = data
+
+                let item: SharePointDriveItem = try await send(request)
+                try await deleteItem(itemId: item.id, accessToken: accessToken)
+                return
+            } catch {
+                lastError = error
+                if !error.isSharePointNotFound, !error.isSharePointFolderNotFound {
+                    throw error
+                }
+            }
+        }
+
+        throw lastError ?? SharePointServiceError.folderNotFound(config.normalizedRootFolderPath)
+    }
+
+    func complianceWorkbookCheck(accessToken: String) async throws -> SharePointComplianceWorkbookCheck {
+        var lastError: Error?
+
+        for driveBasePath in try await driveBasePaths(accessToken: accessToken) {
+            do {
+                let workbookItem = try await complianceWorkbookItem(driveBasePath: driveBasePath, accessToken: accessToken)
+                let workbookResourcePath = "\(driveBasePath)/items/\(workbookItem.id)"
+                let worksheets: GraphCollection<WorkbookWorksheet> = try await sendJSONRequest(
+                    "\(workbookResourcePath)/workbook/worksheets",
+                    accessToken: accessToken
+                )
+                let tables: GraphCollection<WorkbookTable> = try await sendJSONRequest(
+                    "\(workbookResourcePath)/workbook/tables",
+                    accessToken: accessToken
+                )
+
+                return SharePointComplianceWorkbookCheck(
+                    workbookName: workbookItem.name,
+                    worksheetNames: worksheets.value.map { $0.name ?? "Unnamed Sheet" },
+                    tableNames: tables.value.map { $0.name ?? $0.id }
+                )
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw lastError ?? SharePointServiceError.folderNotFound("Circular Compliance.xlsx")
     }
 
     func appendComplianceRecord(_ record: SharePointComplianceRecord, accessToken: String) async throws {
@@ -460,6 +546,38 @@ final class SharePointService {
         throw SharePointServiceError.folderNotFound(attemptedPath)
     }
 
+    private func resolvedUploadPath(baseFolderPath: String,
+                                    subfolderPath: String?,
+                                    driveBasePath: String,
+                                    accessToken: String) async throws -> String {
+        let normalizedSubfolder = subfolderPath?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        guard !normalizedSubfolder.isEmpty else { return baseFolderPath }
+
+        let uploadPath = "\(baseFolderPath)/\(normalizedSubfolder)"
+        if try await folderExists(uploadPath, driveBasePath: driveBasePath, accessToken: accessToken) {
+            return uploadPath
+        }
+
+        throw SharePointServiceError.folderNotFound(uploadPath)
+    }
+
+    private func writableAccessCheckFolderPath(driveBasePath: String, accessToken: String) async throws -> String {
+        let root = config.normalizedRootFolderPath
+        let metadataPath = root.isEmpty ? SharePointFolder.metadata.rawValue : "\(root)/\(SharePointFolder.metadata.rawValue)"
+        if try await folderExists(metadataPath, driveBasePath: driveBasePath, accessToken: accessToken) {
+            return metadataPath
+        }
+
+        if !root.isEmpty,
+           try await folderExists(root, driveBasePath: driveBasePath, accessToken: accessToken) {
+            return root
+        }
+
+        return ""
+    }
+
     private func folderExists(_ folderPath: String, driveBasePath: String, accessToken: String) async throws -> Bool {
         do {
             let _: GraphCollection<SharePointDriveItem> = try await sendJSONRequest(childrenRequestPath(for: folderPath, driveBasePath: driveBasePath), accessToken: accessToken)
@@ -509,6 +627,7 @@ private struct WorkbookWorksheet: Decodable {
 
 private struct WorkbookTable: Decodable {
     let id: String
+    let name: String?
 }
 
 private extension Error {

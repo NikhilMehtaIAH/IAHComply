@@ -162,7 +162,8 @@ struct AdminUploadManualView: View {
             let success = await appState.uploadSharePointPDF(
                 localURL: URL(fileURLWithPath: selectedPDFPath),
                 fileName: fileName,
-                folder: .manuals
+                folder: .manuals,
+                subfolderPath: manualSharePointSubfolderPath
             )
             await MainActor.run {
                 isUploading = false
@@ -217,6 +218,13 @@ struct AdminUploadManualView: View {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = trimmedTitle.isEmpty ? (defaultName as NSString).deletingPathExtension : trimmedTitle
         return "\(base).pdf"
+    }
+
+    private var manualSharePointSubfolderPath: String {
+        if selectedFolder.aircraftType == .gulfstream700 {
+            return "\(selectedFolder.displayName)/\(selectedG7Registration.rawValue)"
+        }
+        return selectedFolder.displayName
     }
 
     private func applyManualMetadataToSyncedItem(fileName: String) {

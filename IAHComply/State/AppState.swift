@@ -25,6 +25,7 @@ class AppState: ObservableObject {
     @Published var graphAccessToken: String? = nil
     @Published var lastSharePointSyncSucceeded: Bool = false
     @Published var pendingComplianceRecords: [SharePointComplianceRecord] = []
+    @Published var complianceSetupCheckMessage: String? = nil
 
     // MARK: - Storage Keys
     private let docsKey      = "iahcomply_documents_v1"
@@ -250,7 +251,11 @@ class AppState: ObservableObject {
             service: service,
             accessToken: accessToken
         )
-        let circularItems = folderItems[.circulars]?.pdfItems ?? []
+        let circularImports = await sharePointCircularImports(
+            rootItems: folderItems[.circulars] ?? [],
+            service: service,
+            accessToken: accessToken
+        )
         let companyDocumentImports = await sharePointCompanyDocumentImports(
             rootItems: folderItems[.companyDocuments] ?? [],
             service: service,
@@ -274,9 +279,9 @@ class AppState: ObservableObject {
                 id: "sharepoint-manual-\(imported.item.id)",
                 title: existingDocument?.title ?? imported.item.displayTitle,
                 type: existingDocument?.type ?? "PDF",
-                aircraftType: existingDocument?.aircraftType,
-                aircraftName: existingDocument?.aircraftName ?? imported.aircraftName,
-                aircraftRegistration: existingDocument?.aircraftRegistration,
+                aircraftType: existingDocument?.aircraftType ?? imported.aircraftType,
+                aircraftName: existingDocument?.aircraftName ?? (imported.aircraftType == nil ? imported.aircraftName : nil),
+                aircraftRegistration: existingDocument?.aircraftRegistration ?? imported.aircraftRegistration,
                 fileSize: imported.item.formattedFileSize,
                 addedDate: imported.item.lastModifiedDateTime ?? Date(),
                 description: existingDocument?.description ?? "Synced from SharePoint.",
@@ -288,24 +293,24 @@ class AppState: ObservableObject {
             )
         }
 
-        circulars = await circularItems.asyncCompactMap { item in
-            guard let localPath = await cacheSharePointPDF(item, service: service, accessToken: accessToken) else { return nil }
-            let existingCircular = existingCircularsByItemId[item.id]
+        circulars = await circularImports.asyncCompactMap { imported in
+            guard let localPath = await cacheSharePointPDF(imported.item, service: service, accessToken: accessToken) else { return nil }
+            let existingCircular = existingCircularsByItemId[imported.item.id]
             var circular = Circular(
-                id: "sharepoint-circular-\(item.id)",
-                refNumber: existingCircular?.refNumber ?? item.displayTitle,
-                title: existingCircular?.title ?? item.displayTitle,
+                id: "sharepoint-circular-\(imported.item.id)",
+                refNumber: existingCircular?.refNumber ?? imported.item.displayTitle,
+                title: existingCircular?.title ?? imported.item.displayTitle,
                 type: existingCircular?.type ?? "Circular",
                 body: existingCircular?.body ?? "Synced from SharePoint.",
-                fileSize: item.formattedFileSize,
-                issuedDate: item.lastModifiedDateTime ?? Date(),
+                fileSize: imported.item.formattedFileSize,
+                issuedDate: imported.item.lastModifiedDateTime ?? Date(),
                 priority: existingCircular?.priority ?? .normal,
-                requiresSignature: existingCircular?.requiresSignature ?? true,
+                requiresSignature: imported.requiresSignature ?? existingCircular?.requiresSignature ?? true,
                 pdfLocalPath: localPath,
                 sharePointDriveId: sharePointConfig.driveId,
-                sharePointItemId: item.id,
-                sharePointWebURL: item.webUrl,
-                sharePointRemoteModifiedAt: item.lastModifiedDateTime
+                sharePointItemId: imported.item.id,
+                sharePointWebURL: imported.item.webUrl,
+                sharePointRemoteModifiedAt: imported.item.lastModifiedDateTime
             )
             circular.signatures = existingSignatures[circular.id] ?? []
             return circular
@@ -330,7 +335,9 @@ class AppState: ObservableObject {
         }
 
         pruneStalePDFTabs()
-        customAircraftNames = manualImports.map(\.aircraftName).uniqueSorted()
+        customAircraftNames = manualImports.compactMap { imported in
+            imported.aircraftType == nil ? imported.aircraftName : nil
+        }.uniqueSorted()
         companyDocCategories = sharePointCompanyDocumentCategories(rootItems: folderItems[.companyDocuments] ?? [], imports: companyDocumentImports)
         save()
         return documents.count + circulars.count + companyDocs.count
@@ -344,13 +351,61 @@ class AppState: ObservableObject {
         }
 
         for folder in rootItems.folderItems {
+            let aircraftType = AircraftType.matchingDisplayName(folder.name)
             let nestedItems = (try? await service.listChildren(itemId: folder.id, accessToken: accessToken)) ?? []
             imports += nestedItems.pdfItems.map {
-                SharePointManualImport(item: $0, aircraftName: folder.name)
+                SharePointManualImport(
+                    item: $0,
+                    aircraftName: folder.name,
+                    aircraftType: aircraftType
+                )
+            }
+
+            guard aircraftType == .gulfstream700 else { continue }
+            for registrationFolder in nestedItems.folderItems {
+                let registration = G7AircraftRegistration(rawValue: registrationFolder.name)
+                let registrationItems = (try? await service.listChildren(itemId: registrationFolder.id, accessToken: accessToken)) ?? []
+                imports += registrationItems.pdfItems.map {
+                    SharePointManualImport(
+                        item: $0,
+                        aircraftName: folder.name,
+                        aircraftType: aircraftType,
+                        aircraftRegistration: registration
+                    )
+                }
             }
         }
 
         return imports
+    }
+
+    private func sharePointCircularImports(rootItems: [SharePointDriveItem],
+                                           service: SharePointService,
+                                           accessToken: String) async -> [SharePointCircularImport] {
+        var imports = rootItems.pdfItems.map {
+            SharePointCircularImport(item: $0)
+        }
+
+        for folder in rootItems.folderItems {
+            let nestedItems = (try? await service.listChildren(itemId: folder.id, accessToken: accessToken)) ?? []
+            let requiresSignature = circularSignatureRequirement(forFolderNamed: folder.name)
+            imports += nestedItems.pdfItems.map {
+                SharePointCircularImport(item: $0, requiresSignature: requiresSignature)
+            }
+        }
+
+        return imports
+    }
+
+    private func circularSignatureRequirement(forFolderNamed folderName: String) -> Bool? {
+        switch folderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "requires compliance":
+            return true
+        case "information only":
+            return false
+        default:
+            return nil
+        }
     }
 
     private func sharePointCompanyDocumentImports(rootItems: [SharePointDriveItem],
@@ -398,12 +453,12 @@ class AppState: ObservableObject {
     }
 
     @MainActor
-    func uploadSharePointPDF(localURL: URL, fileName: String, folder: SharePointFolder) async -> Bool {
-        await uploadSharePointPDFItem(localURL: localURL, fileName: fileName, folder: folder) != nil
+    func uploadSharePointPDF(localURL: URL, fileName: String, folder: SharePointFolder, subfolderPath: String? = nil) async -> Bool {
+        await uploadSharePointPDFItem(localURL: localURL, fileName: fileName, folder: folder, subfolderPath: subfolderPath) != nil
     }
 
     @MainActor
-    func uploadSharePointPDFItem(localURL: URL, fileName: String, folder: SharePointFolder) async -> SharePointDriveItem? {
+    func uploadSharePointPDFItem(localURL: URL, fileName: String, folder: SharePointFolder, subfolderPath: String? = nil) async -> SharePointDriveItem? {
         guard let graphAccessToken else {
             microsoftAuthMessage = "Microsoft sign-in is required before uploading to SharePoint."
             return nil
@@ -412,7 +467,13 @@ class AppState: ObservableObject {
         do {
             let safeName = fileName.hasSuffix(".pdf") ? fileName : "\(fileName).pdf"
             let service = SharePointService(config: sharePointConfig)
-            let item = try await service.uploadSmallFile(localURL: localURL, folder: folder, fileName: safeName, accessToken: graphAccessToken)
+            let item = try await service.uploadSmallFile(
+                localURL: localURL,
+                folder: folder,
+                subfolderPath: subfolderPath,
+                fileName: safeName,
+                accessToken: graphAccessToken
+            )
             _ = await syncSharePointReadOnly()
             return item
         } catch {
@@ -836,6 +897,37 @@ class AppState: ObservableObject {
     }
 
     @MainActor
+    func checkComplianceSetup() async {
+        if graphAccessToken == nil {
+            await signInToMicrosoft()
+        }
+
+        guard let graphAccessToken else {
+            complianceSetupCheckMessage = "Microsoft sign-in is required before checking the compliance workbook."
+            microsoftAuthMessage = complianceSetupCheckMessage
+            return
+        }
+
+        let service = SharePointService(config: sharePointConfig)
+        do {
+            try await service.verifySiteWriteAccess(accessToken: graphAccessToken)
+            let workbookCheck = try await service.complianceWorkbookCheck(accessToken: graphAccessToken)
+            let tableMessage = workbookCheck.hasComplianceTable
+                ? "Compliance table found."
+                : "No Compliance/Table1 table found; the app will try to create it on the first Excel write."
+            let sheetList = workbookCheck.worksheetNames.isEmpty
+                ? "No worksheets reported."
+                : "Worksheets: \(workbookCheck.worksheetNames.joined(separator: ", "))."
+            complianceSetupCheckMessage = "SharePoint write access confirmed. Found \(workbookCheck.workbookName). Excel workbook opens through Graph. \(tableMessage) \(sheetList)"
+            microsoftAuthMessage = complianceSetupCheckMessage
+        } catch {
+            lastSharePointSyncSucceeded = false
+            complianceSetupCheckMessage = "Compliance setup check failed: \(error.localizedDescription)"
+            microsoftAuthMessage = complianceSetupCheckMessage
+        }
+    }
+
+    @MainActor
     func flushPendingComplianceRecordsIfPossible() async {
         guard let graphAccessToken, !pendingComplianceRecords.isEmpty else { return }
 
@@ -1068,6 +1160,13 @@ private extension SharePointDriveItem {
 private struct SharePointManualImport {
     let item: SharePointDriveItem
     let aircraftName: String
+    var aircraftType: AircraftType? = nil
+    var aircraftRegistration: G7AircraftRegistration? = nil
+}
+
+private struct SharePointCircularImport {
+    let item: SharePointDriveItem
+    var requiresSignature: Bool? = nil
 }
 
 private struct SharePointCompanyDocumentImport {
